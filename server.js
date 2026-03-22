@@ -1,6 +1,8 @@
 const express = require("express");
 const cors = require("cors");
 const rateLimit = require("express-rate-limit");
+const jwt = require("jsonwebtoken");
+const cookieParser = require("cookie-parser");
 
 const app = express();
 const PORT = 3000;
@@ -9,12 +11,15 @@ const PORT = 3000;
 // Configuration
 // ============================================================
 
-// Bearer token for /api/oil-prices
-const BEARER_TOKEN = "supersecrettoken123";
+// JWT configuration
+const JWT_SECRET =
+  process.env.JWT_SECRET || "dev_jwt_secret_change_in_production";
+const JWT_EXPIRES_IN = "1h";
 
-// Basic Auth credentials for /dashboard
-const BASIC_AUTH_USER = "admin";
-const BASIC_AUTH_PASS = "password123";
+// Users store (username -> password)
+const USERS = {
+  admin: "password123",
+};
 
 // ============================================================
 // Static Oil Price Data
@@ -46,6 +51,11 @@ const oilPriceData = {
   ],
 };
 
+// Parse JSON bodies and cookies
+app.use(express.json());
+app.use(express.urlencoded({ extended: false }));
+app.use(cookieParser());
+
 // ============================================================
 // Middleware Layer 1: IP Filtering
 // ============================================================
@@ -71,7 +81,7 @@ app.use((req, res, next) => {
 app.use(
   cors({
     origin: `http://localhost:${PORT}`,
-  })
+  }),
 );
 
 // ============================================================
@@ -92,10 +102,10 @@ const limiter = rateLimit({
 app.use(limiter);
 
 // ============================================================
-// Middleware: Bearer Token Authentication (route-level)
+// Middleware: JWT Bearer Token Authentication (route-level)
 // ============================================================
 // Protects the /api/oil-prices endpoint.
-// Expects header: Authorization: Bearer <token>
+// Expects header: Authorization: Bearer <jwt>
 
 function bearerAuth(req, res, next) {
   const authHeader = req.headers["authorization"];
@@ -108,40 +118,37 @@ function bearerAuth(req, res, next) {
 
   const token = authHeader.split(" ")[1];
 
-  if (token !== BEARER_TOKEN) {
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    req.user = decoded;
+    next();
+  } catch (err) {
     return res
       .status(401)
-      .json({ error: "Unauthorized: Invalid Bearer token." });
+      .json({ error: "Unauthorized: Invalid or expired token." });
   }
-
-  next();
 }
 
 // ============================================================
-// Middleware: Basic Auth (route-level)
+// Middleware: Cookie JWT Authentication (route-level)
 // ============================================================
 // Protects the /dashboard endpoint.
-// Uses HTTP Basic Authentication via browser prompt.
+// Reads JWT from the "token" cookie. Redirects to /login if missing/invalid.
 
-function basicAuth(req, res, next) {
-  const authHeader = req.headers["authorization"];
+function cookieAuth(req, res, next) {
+  const token = req.cookies.token;
 
-  if (!authHeader || !authHeader.startsWith("Basic ")) {
-    res.set("WWW-Authenticate", 'Basic realm="Dashboard"');
-    return res.status(401).send("Authentication required.");
+  if (!token) {
+    return res.redirect("/login");
   }
 
-  const base64Credentials = authHeader.split(" ")[1];
-  const credentials = Buffer.from(base64Credentials, "base64").toString(
-    "utf-8"
-  );
-  const [username, password] = credentials.split(":");
-
-  if (username === BASIC_AUTH_USER && password === BASIC_AUTH_PASS) {
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    req.user = decoded;
     next();
-  } else {
-    res.set("WWW-Authenticate", 'Basic realm="Dashboard"');
-    return res.status(401).send("Invalid credentials.");
+  } catch (err) {
+    res.clearCookie("token");
+    return res.redirect("/login");
   }
 }
 
@@ -149,13 +156,96 @@ function basicAuth(req, res, next) {
 // Routes
 // ============================================================
 
-// GET /api/oil-prices — Protected by Bearer Token
+// POST /auth/token — Issue a JWT given valid username + password (API clients)
+app.post("/auth/token", (req, res) => {
+  const { username, password } = req.body;
+
+  if (!username || !password) {
+    return res
+      .status(400)
+      .json({ error: "Username and password are required." });
+  }
+
+  if (!USERS[username] || USERS[username] !== password) {
+    return res.status(401).json({ error: "Invalid credentials." });
+  }
+
+  const token = jwt.sign({ username }, JWT_SECRET, {
+    expiresIn: JWT_EXPIRES_IN,
+  });
+  res.json({ token });
+});
+
+// GET /api/oil-prices — Protected by JWT Bearer Token
 app.get("/api/oil-prices", bearerAuth, (req, res) => {
   res.json(oilPriceData);
 });
 
-// GET /dashboard — Protected by Basic Auth, serves an HTML page
-app.get("/dashboard", basicAuth, (req, res) => {
+// GET /login — Shows a login form
+app.get("/login", (req, res) => {
+  const error = req.query.error
+    ? '<p style="color:red;">Invalid username or password.</p>'
+    : "";
+  res.send(`
+  <!DOCTYPE html>
+  <html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Login</title>
+    <style>
+      body { font-family: Arial, sans-serif; margin: 40px; background: #f4f4f4; display: flex; justify-content: center; }
+      .login-box { background: #fff; padding: 30px 40px; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); width: 320px; }
+      h1 { color: #2c3e50; text-align: center; }
+      label { display: block; margin-top: 15px; color: #333; font-weight: bold; }
+      input { width: 100%; padding: 10px; margin-top: 5px; border: 1px solid #ddd; border-radius: 4px; box-sizing: border-box; }
+      button { width: 100%; padding: 12px; margin-top: 20px; background: #2c3e50; color: #fff; border: none; border-radius: 4px; font-size: 16px; cursor: pointer; }
+      button:hover { background: #34495e; }
+    </style>
+  </head>
+  <body>
+    <div class="login-box">
+      <h1>Dashboard Login</h1>
+      ${error}
+      <form method="POST" action="/login">
+        <label for="username">Username</label>
+        <input type="text" id="username" name="username" required />
+        <label for="password">Password</label>
+        <input type="password" id="password" name="password" required />
+        <button type="submit">Sign In</button>
+      </form>
+    </div>
+  </body>
+  </html>`);
+});
+
+// POST /login — Validate credentials, set JWT cookie, redirect to dashboard
+app.post("/login", (req, res) => {
+  const { username, password } = req.body;
+
+  if (
+    !username ||
+    !password ||
+    !USERS[username] ||
+    USERS[username] !== password
+  ) {
+    return res.redirect("/login?error=1");
+  }
+
+  const token = jwt.sign({ username }, JWT_SECRET, {
+    expiresIn: JWT_EXPIRES_IN,
+  });
+
+  res.cookie("token", token, {
+    httpOnly: true,
+    maxAge: 60 * 60 * 1000, // 1 hour
+  });
+
+  res.redirect("/dashboard");
+});
+
+// GET /dashboard — Protected by Cookie JWT, serves an HTML page
+app.get("/dashboard", cookieAuth, (req, res) => {
   const rows = oilPriceData.data
     .map(
       (item) => `
@@ -166,7 +256,7 @@ app.get("/dashboard", basicAuth, (req, res) => {
         <td style="color: ${item.change >= 0 ? "green" : "red"}">
           ${item.change >= 0 ? "+" : ""}${item.change.toFixed(2)}
         </td>
-      </tr>`
+      </tr>`,
     )
     .join("");
 
@@ -213,12 +303,10 @@ app.get("/dashboard", basicAuth, (req, res) => {
   res.send(html);
 });
 
-// GET /logout — Clears the Basic Auth session and shows a logged-out message
+// GET /logout — Clears the JWT cookie and shows logged-out page
 app.get("/logout", (req, res) => {
-  // Send a 401 to force the browser to clear cached Basic Auth credentials,
-  // then display a "Logged Out" message.
-  res.set("WWW-Authenticate", 'Basic realm="Dashboard"');
-  res.status(401).send(`
+  res.clearCookie("token");
+  res.send(`
   <!DOCTYPE html>
   <html lang="en">
   <head>
